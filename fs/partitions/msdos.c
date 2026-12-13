@@ -164,15 +164,15 @@ static void parse_extended(struct parsed_partitions *state,
 				if (next + size > first_sector + first_size)
 					continue;
 			}
-
 #ifdef CONFIG_MACH_OLYMPUS
 #define MB002			0x001000
 #define MB016			0x008000
 #define OLYMPUS_SYSTEM_START	0x00E000
 #define OLYMPUS_OSH_START	0x0AE000
 #define OLYMPUS_OSH_END 	0x22DFFF
-#define OLYMPUS_DATA_START	0x378000
-#define OLYMPUS_PREINSTALL_START	0x778000
+#define OLYMPUS_CACHE_START	0x238000
+#define OLYMPUS_DATA_START	0x240000
+#define OLYMPUS_PREINSTALL_START	0x823800
 #define OLYMPUS_PREINSTALL_END 	0x8247FF
 
 
@@ -186,6 +186,11 @@ static void parse_extended(struct parsed_partitions *state,
 				printk("Fixing up osh part\n");
 				next = (OLYMPUS_OSH_END-MB002+1ULL)*sector_size;
 				size = MB002*sector_size;
+			}
+			else if (next == OLYMPUS_CACHE_START*sector_size)
+			{
+				printk("Fixing up cache part\n");
+				size = (OLYMPUS_DATA_START-OLYMPUS_CACHE_START)*sector_size;
 			}
 			else if (next == OLYMPUS_DATA_START*sector_size)
 			{
@@ -466,6 +471,40 @@ static struct {
 	{0, NULL},
 };
  
+#ifdef CONFIG_MACH_OLYMPUS
+/*
+ * The Olympus extended partition chain does not always hold the layout that
+ * the installed ROM uses.  One wrong or missing entry moves every later
+ * partition number, and then /cache and /data point at the wrong sectors and
+ * do not mount.  These are the numbers of the working CM11 kernel, so set
+ * them here and stop depending on the chain.
+ */
+static void olympus_fix_layout(struct parsed_partitions *state)
+{
+	static const struct {
+		int idx;
+		sector_t start;
+		sector_t size;
+	} fix[] = {
+		{ 12, 0x00E000, 0x21F000 },    /* system     */
+		{ 13, 0x22E000, 0x001000 },    /* osh        */
+		{ 15, 0x238000, 0x008000 },    /* cache      */
+		{ 16, 0x240000, 0x5E3800 },    /* data       */
+		{ 17, 0x823800, 0x001000 },    /* preinstall */
+	};
+	int i;
+
+	for (i = 0; i < sizeof(fix) / sizeof(fix[0]); i++) {
+		if (fix[i].idx >= state->next)
+			continue;
+		state->parts[fix[i].idx].from = fix[i].start;
+		state->parts[fix[i].idx].size = fix[i].size;
+		printk("olympus: part %d = 0x%010llx - 0x%010llx\n",
+		       fix[i].idx, fix[i].start, fix[i].start + fix[i].size);
+	}
+}
+#endif
+
 int msdos_partition(struct parsed_partitions *state)
 {
 	sector_t sector_size = bdev_logical_block_size(state->bdev) / 512;
@@ -584,6 +623,11 @@ int msdos_partition(struct parsed_partitions *state)
 		subtypes[n].parse(state, start_sect(p) * sector_size,
 				  nr_sects(p) * sector_size, slot);
 	}
+#ifdef CONFIG_MACH_OLYMPUS
+	/* Only the internal card uses this layout. */
+	if (!strcmp(state->name, "mmcblk0"))
+		olympus_fix_layout(state);
+#endif
 	put_dev_sector(sect);
 	return 1;
 }
