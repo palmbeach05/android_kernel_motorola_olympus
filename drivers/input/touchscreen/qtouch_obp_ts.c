@@ -285,7 +285,10 @@ static irqreturn_t qtouch_ts_irq_handler(int irq, void *dev_id)
 	queue_work(qtouch_ts_wq, &ts->work);
 
 	QTOUCH_INFO("%s: Exit...\n",__func__);
-	return 0; 
+	/* The work item owns this interrupt, so it is handled.  Returning 0
+	 * (IRQ_NONE) lets genirq count every touch as spurious and switch the
+	 * line off after 99900 of them. */
+	return IRQ_HANDLED;
 }
 
 static int qtouch_write(struct qtouch_ts_data *ts, void *buf, int buf_sz)
@@ -2398,6 +2401,25 @@ static int qtouch_ts_probe(struct i2c_client *client,
 
 	ts->irqStatus = TRUE;
 	qtouch_tsdebug = tmpDbg;
+
+	/*
+	 * request_irq() above asks for a falling edge only, but the chip holds
+	 * CHG low until the host reads the pending message.  A message can
+	 * already be waiting here: the reset in this probe makes one, and
+	 * clean_i2c() reads it a byte at a time, which does not consume it.
+	 * The edge is then gone, the line stays low, and no touch is ever
+	 * reported.  Android hides this, because its screen off/on cycle calls
+	 * qtouch_ts_resume() and drains the message; recovery never suspends,
+	 * so touch stayed dead there.  Drain it now.  The work item reads
+	 * messages until CHG goes high, and stops at once on a 0xff report id,
+	 * so this cannot spin.
+	 */
+	if (gpio_get_value(pdata->gpio_intr) == 0)
+	{
+		QTOUCH_ERR("%s: INTR still low after request_irq, draining\n",
+			   __func__);
+		queue_work(qtouch_ts_wq, &ts->work);
+	}
 
 	err = device_create_file(&ts->client->dev, &dev_attr_irqStatus);
 	if (err != 0) {
