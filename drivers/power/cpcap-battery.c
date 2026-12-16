@@ -37,6 +37,11 @@
 #include <linux/time.h>
 #include <linux/miscdevice.h>
 #include <linux/debugfs.h>
+#include <linux/earlysuspend.h>
+#include <linux/sysfs.h>
+#include <linux/kobject.h>
+#include <linux/workqueue.h>
+#include "cpcap_charge_table.h"
 
 #define CPCAP_BATT_IRQ_BATTDET 0x01
 #define CPCAP_BATT_IRQ_OV      0x02
@@ -44,6 +49,30 @@
 #define CPCAP_BATT_IRQ_ADCDONE 0x08
 #define CPCAP_BATT_IRQ_MACRO   0x10
 #define CPCAP_BATT_IRQ_LOWBPHL 0x20
+#define SAMPLING_RATE_MS	20000
+
+static int own_charger_enabled;
+static unsigned long sampling_rate;
+static int battery_old_cap = -1;
+static long max_battery_level = 100;
+static struct workqueue_struct *wq;
+static struct delayed_work update_battery;
+
+static int __init cpcap_charger_enabled(char *s)
+{
+	if (s == NULL) {
+		own_charger_enabled = 0;
+		return 1;
+	}
+
+	if (!strcmp(s, "y"))
+		own_charger_enabled = 1;
+	else
+		own_charger_enabled = 0;
+
+	return 1;
+}
+__setup("cpcap_charger_enabled=", cpcap_charger_enabled);
 
 static long cpcap_batt_ioctl(struct file *file,
 			    unsigned int cmd,
@@ -131,6 +160,9 @@ static struct platform_driver cpcap_batt_driver = {
 };
 
 static struct cpcap_batt_ps *cpcap_batt_sply;
+static int cpcap_batt_status(struct cpcap_batt_ps *sply);
+static int cpcap_batt_counter(struct cpcap_batt_ps *sply);
+static int cpcap_batt_value(struct cpcap_batt_ps *sply, int value);
 
 void cpcap_batt_irq_hdlr(enum cpcap_irqs irq, void *data)
 {
@@ -426,7 +458,10 @@ static int cpcap_batt_get_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		val->intval = sply->batt_state.status;
+		if (own_charger_enabled)
+			val->intval = cpcap_batt_status(sply);
+		else
+			val->intval = sply->batt_state.status;
 		break;
 
 	case POWER_SUPPLY_PROP_HEALTH:
@@ -442,16 +477,31 @@ static int cpcap_batt_get_property(struct power_supply *psy,
 		break;
 
 	case POWER_SUPPLY_PROP_CAPACITY:
-		val->intval = sply->batt_state.batt_capacity_one;
+		if (own_charger_enabled)
+			val->intval = cpcap_batt_counter(sply);
+		else
+			val->intval = sply->batt_state.batt_capacity_one;
 		break;
 
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		val->intval = sply->batt_state.batt_volt;
+		if (own_charger_enabled)
+			val->intval = cpcap_batt_value(sply,
+						       CPCAP_ADC_BATTP) * 1000;
+		else
+			val->intval = sply->batt_state.batt_volt;
 		break;
 
 	case POWER_SUPPLY_PROP_TEMP:
-		if (!sply->temp_from_user)
+		if (own_charger_enabled) {
+			int kelvin = cpcap_batt_value(sply,
+						      CPCAP_ADC_AD0_BATTDETB);
+
+			if (kelvin > 200 && kelvin < 400)
+				sply->batt_state.batt_temp =
+					(kelvin - 273) * 10;
+		} else if (!sply->temp_from_user) {
 			cpcap_batt_read_temp(sply);
+		}
 		val->intval = sply->batt_state.batt_temp;
 		break;
 
@@ -460,7 +510,10 @@ static int cpcap_batt_get_property(struct power_supply *psy,
 		break;
 
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
-		val->intval = sply->batt_state.batt_capacity_one;
+		if (own_charger_enabled)
+			val->intval = cpcap_batt_counter(sply);
+		else
+			val->intval = sply->batt_state.batt_capacity_one;
 		break;
 
 	default:
@@ -470,6 +523,161 @@ static int cpcap_batt_get_property(struct power_supply *psy,
 
 	return ret;
 }
+
+static int cpcap_batt_value(struct cpcap_batt_ps *sply, int value)
+{
+	struct cpcap_adc_request req;
+
+	memset(&req, 0, sizeof(req));
+	req.format = CPCAP_ADC_FORMAT_CONVERTED;
+	req.timing = CPCAP_ADC_TIMING_IMM;
+	req.type = CPCAP_ADC_TYPE_BANK_0;
+
+	if (cpcap_adc_sync_read(sply->cpcap, &req))
+		return 0;
+
+	return req.result[value];
+}
+
+static int cpcap_batt_counter(struct cpcap_batt_ps *sply)
+{
+	int i, volt_batt;
+	u32 cap = 0;
+
+	volt_batt = cpcap_batt_value(sply, CPCAP_ADC_BATTP);
+
+	if (volt_batt <= 3500) {
+		cap = 0;
+	} else if (volt_batt >= 4180) {
+		cap = 100;
+	} else {
+		for (i = 0; i < ARRAY_SIZE(tbl); i++) {
+			if (tbl[i].capacity >= max_battery_level) {
+				cap = 100;
+				break;
+			}
+			if (volt_batt <= tbl[i].volt_batt) {
+				cap = tbl[i].capacity;
+				break;
+			}
+		}
+	}
+
+	/* Keep the percentage from rising while discharging. */
+	if (battery_old_cap == -1) {
+		battery_old_cap = cap;
+	} else if (cap > battery_old_cap &&
+		   !(sply->usb_state.online == 1 ||
+		     sply->ac_state.online == 1)) {
+		cap = battery_old_cap;
+	} else {
+		battery_old_cap = cap;
+	}
+
+	return cap;
+}
+
+static int cpcap_batt_status(struct cpcap_batt_ps *sply)
+{
+	int amperage = 0;
+
+	amperage = cpcap_batt_value(sply, CPCAP_ADC_CHG_ISENSE);
+	if (sply->usb_state.online == 1 || sply->ac_state.online == 1) {
+		cpcap_regacc_write(sply->cpcap, CPCAP_REG_CRM, 949, 949);
+		cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCD0, 186, 186);
+		cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCC2, 16758,
+				   16758);
+		cpcap_regacc_write(sply->cpcap, CPCAP_REG_UCTM, 0,
+				   CPCAP_BIT_UCTM);
+		if (amperage < 100 && amperage > 50) {
+			printk("Your charger not powerful, try reconnect or change charger, %d mA\n",
+			       amperage);
+			return POWER_SUPPLY_STATUS_DISCHARGING;
+		}
+		if (cpcap_batt_counter(sply) > 95)
+			return POWER_SUPPLY_STATUS_FULL;
+		else
+			return POWER_SUPPLY_STATUS_CHARGING;
+	} else {
+		cpcap_regacc_write(sply->cpcap, CPCAP_REG_CRM, 944, 944);
+		cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCC2, 310, 310);
+		cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCD0, 0, 0);
+		cpcap_regacc_write(sply->cpcap, CPCAP_REG_UCTM, 0,
+				   CPCAP_BIT_UCTM);
+		return POWER_SUPPLY_STATUS_DISCHARGING;
+	}
+}
+
+static void cpcap_batt_phasing(void)
+{
+	struct cpcap_batt_ps *sply = cpcap_batt_sply;
+	struct cpcap_adc_phase phase;
+
+	phase.offset_batti = 0;
+	phase.slope_batti = 128;
+	phase.offset_chrgi = 0;
+	phase.slope_chrgi = 128;
+	phase.offset_battp = 0;
+	phase.slope_battp = 128;
+	phase.offset_bp = 0;
+	phase.slope_bp = 128;
+	phase.offset_battt = 0;
+	phase.slope_battt = 128;
+	phase.offset_chrgv = 128;
+	phase.slope_chrgv = 128;
+
+	cpcap_adc_phase(sply->cpcap, &phase);
+
+	cpcap_uc_start(sply->cpcap, CPCAP_BANK_PRIMARY, CPCAP_MACRO_7);
+	cpcap_uc_start(sply->cpcap, CPCAP_BANK_PRIMARY, CPCAP_MACRO_9);
+	cpcap_uc_start(sply->cpcap, CPCAP_BANK_PRIMARY, CPCAP_MACRO_12);
+
+	cpcap_regacc_write(sply->cpcap, CPCAP_REG_CCM, 1002, 1002);
+	cpcap_regacc_write(sply->cpcap, CPCAP_REG_CRM, 944, 944);
+	cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCC2, 310, 310);
+	cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCAL1, 504, 504);
+	cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCAL2, 506, 506);
+	cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCD0, 0, 0);
+	cpcap_regacc_write(sply->cpcap, CPCAP_REG_UCTM, 0,
+			   CPCAP_BIT_UCTM);
+}
+
+static void cpcap_batt_update(struct work_struct *work)
+{
+	struct cpcap_batt_ps *sply = cpcap_batt_sply;
+
+	if (!sply)
+		return;
+
+	power_supply_changed(&sply->batt);
+	queue_delayed_work_on(0, wq, &update_battery, sampling_rate);
+}
+
+#ifdef CONFIG_HAS_EARLYSUSPEND
+static void battery_early_suspend(struct early_suspend *handler)
+{
+	if (!wq)
+		return;
+	flush_workqueue(wq);
+	cancel_delayed_work_sync(&update_battery);
+	pr_info("Battery work has stopped\n");
+}
+
+static void battery_late_resume(struct early_suspend *handler)
+{
+	if (!wq)
+		return;
+	queue_delayed_work_on(0, wq, &update_battery, 1);
+	pr_info("Battery work has resumed\n");
+}
+
+static struct early_suspend battery_state_suspend = {
+	.level = EARLY_SUSPEND_LEVEL_BLANK_SCREEN + 1,
+	.suspend = battery_early_suspend,
+	.resume = battery_late_resume,
+};
+#endif
+
 #ifdef CONFIG_MOT_CHARGING_DIS
 #define CPCAP_BATTERY_ATTR(_name)					\
 {									\
@@ -616,9 +824,11 @@ static int cpcap_batt_probe(struct platform_device *pdev)
 	sply->cpcap->battdata = sply;
 	cpcap_batt_sply = sply;
 
-	ret = misc_register(&batt_dev);
-	if (ret)
-		goto unregusb_exit;
+	if (!own_charger_enabled) {
+		ret = misc_register(&batt_dev);
+		if (ret)
+			goto unregusb_exit;
+	}
 
 	ret = cpcap_irq_register(sply->cpcap, CPCAP_IRQ_VBUSOV,
 				 cpcap_batt_irq_hdlr, sply);
@@ -672,6 +882,18 @@ static int cpcap_batt_probe(struct platform_device *pdev)
 	if (ret)
 		goto unregirq_exit;
 
+	if (own_charger_enabled) {
+		cpcap_batt_phasing();
+		sampling_rate = msecs_to_jiffies(SAMPLING_RATE_MS);
+		wq = create_singlethread_workqueue("battery_update_workqueue");
+		if (!wq) {
+			ret = -ENOMEM;
+			goto unregirq_exit;
+		}
+		INIT_DELAYED_WORK(&update_battery, cpcap_batt_update);
+		queue_delayed_work_on(0, wq, &update_battery, sampling_rate);
+	}
+
 	goto prb_exit;
 
 unregirq_exit:
@@ -688,7 +910,8 @@ unregmisc_exit:
 #ifdef CONFIG_MOT_CHARGING_DIS
 	cpcap_battery_destroy_attrs(sply->batt.dev);
 #endif
-	misc_deregister(&batt_dev);
+	if (!own_charger_enabled)
+		misc_deregister(&batt_dev);
 unregusb_exit:
 	power_supply_unregister(&sply->usb);
 unregbatt_exit:
@@ -709,7 +932,15 @@ static int cpcap_batt_remove(struct platform_device *pdev)
 #ifdef CONFIG_MOT_CHARGING_DIS
 	cpcap_battery_destroy_attrs(sply->batt.dev);
 #endif
-	misc_deregister(&batt_dev);
+	if (own_charger_enabled) {
+		if (wq) {
+			cancel_delayed_work_sync(&update_battery);
+			destroy_workqueue(wq);
+			wq = NULL;
+		}
+	} else {
+		misc_deregister(&batt_dev);
+	}
 	cpcap_irq_free(sply->cpcap, CPCAP_IRQ_VBUSOV);
 	cpcap_irq_free(sply->cpcap, CPCAP_IRQ_BATTDETB);
 	cpcap_irq_free(sply->cpcap, CPCAP_IRQ_CC_CAL);
@@ -798,6 +1029,42 @@ void cpcap_batt_set_usb_prop_curr(struct cpcap_device *cpcap, unsigned int curr)
 	}
 }
 EXPORT_SYMBOL(cpcap_batt_set_usb_prop_curr);
+
+static ssize_t show_max_battery_level(struct kobject *kobj,
+				      struct kobj_attribute *attr, char *buf)
+{
+	return sprintf(buf, "%lu\n", max_battery_level);
+}
+
+static ssize_t store_max_battery_level(struct kobject *kobj,
+				       struct kobj_attribute *attr,
+				       const char *buf, size_t count)
+{
+	unsigned long val;
+	int ret;
+
+	ret = strict_strtoul(buf, 0, &val);
+	if (ret < 0)
+		return ret;
+
+	max_battery_level = val;
+	return count;
+}
+
+static struct kobj_attribute cpcap_batt_attribute =
+	__ATTR(max_battery_level, 0666, show_max_battery_level,
+	       store_max_battery_level);
+
+static struct attribute *cpcap_batt_attributes[] = {
+	&cpcap_batt_attribute.attr,
+	NULL
+};
+
+static struct attribute_group battery_control_group = {
+	.attrs = cpcap_batt_attributes,
+};
+
+static struct kobject *battery_control_kobj;
 
 /*
  * Debugfs interface to test how system works with different values of
@@ -942,12 +1209,41 @@ late_initcall(cpcap_batt_debug_init);
 
 static int __init cpcap_batt_init(void)
 {
+	if (own_charger_enabled) {
+		int ret;
+
+		battery_control_kobj =
+			kobject_create_and_add("battery_control", kernel_kobj);
+		if (!battery_control_kobj) {
+			pr_err("%s battery_control kobject create failed!\n",
+			       __func__);
+			return -ENOMEM;
+		}
+
+		ret = sysfs_create_group(battery_control_kobj,
+					 &battery_control_group);
+		if (ret) {
+			pr_info("%s battery_control sysfs create failed!\n",
+				__func__);
+			kobject_put(battery_control_kobj);
+			return ret;
+		}
+
+#ifdef CONFIG_HAS_EARLYSUSPEND
+		register_early_suspend(&battery_state_suspend);
+#endif
+	}
+
 	return platform_driver_register(&cpcap_batt_driver);
 }
 subsys_initcall(cpcap_batt_init);
 
 static void __exit cpcap_batt_exit(void)
 {
+#ifdef CONFIG_HAS_EARLYSUSPEND
+	if (own_charger_enabled)
+		unregister_early_suspend(&battery_state_suspend);
+#endif
 	platform_driver_unregister(&cpcap_batt_driver);
 }
 module_exit(cpcap_batt_exit);
