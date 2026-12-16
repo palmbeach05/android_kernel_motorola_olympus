@@ -687,7 +687,7 @@ static int __init parse_tag_cmdline(const struct tag *tag)
 {
 #ifdef CONFIG_MACH_OLYMPUS
         char *tmp_cmdline = (char *) tag->u.cmdline.cmdline;
-        char *cmdline_tok = strsep(&tmp_cmdline," ");
+        char *cmdline_tok;
         const char excl1[] = "vmalloc=", excl2[] = "nvmem=", excl3[] = "mem=", excl4[] = "security=";
 
         while ((cmdline_tok = strsep(&tmp_cmdline," ")) != NULL)
