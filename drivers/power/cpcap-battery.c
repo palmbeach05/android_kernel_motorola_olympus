@@ -30,6 +30,7 @@
 #include <linux/types.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/spi/cpcap.h>
 #include <linux/spi/cpcap-regbits.h>
 #include <linux/spi/spi.h>
@@ -78,6 +79,7 @@ struct cpcap_batt_ps {
 	unsigned long last_run_time;
 	bool no_update;
 	bool disable_charging;
+	bool temp_from_user;
 };
 
 static const struct file_operations batt_fops = {
@@ -256,6 +258,7 @@ static long cpcap_batt_ioctl(struct file *file,
 		if (copy_from_user((void *)&sply->batt_state,
 				   (void *)arg, sizeof(struct cpcap_batt_data)))
 			return -EFAULT;
+		sply->temp_from_user = true;
 		power_supply_changed(&sply->batt);
 
 		if (data->batt_changed)
@@ -388,6 +391,31 @@ static int cpcap_batt_usb_get_property(struct power_supply *psy,
 	return ret;
 }
 
+/*
+ * Battery temperature for recovery.  battd writes batt_state.batt_temp from
+ * userspace on Android; in recovery nothing does, so the value stayed at the
+ * 230 set in probe.  Read the battery thermistor (ADC channel AD0_BATTDETB)
+ * until userspace writes a value.  cpcap-adc.c returns the channel in Kelvin
+ * (temp_map).  AD3 is the charging die temperature, not the battery.
+ */
+static void cpcap_batt_read_temp(struct cpcap_batt_ps *sply)
+{
+	struct cpcap_adc_request req;
+	int kelvin;
+
+	memset(&req, 0, sizeof(req));
+	req.type = CPCAP_ADC_TYPE_BANK_0;
+	req.format = CPCAP_ADC_FORMAT_CONVERTED;
+	req.timing = CPCAP_ADC_TIMING_IMM;
+
+	if (cpcap_adc_sync_read(sply->cpcap, &req))
+		return;
+
+	kelvin = req.result[CPCAP_ADC_AD0_BATTDETB];
+	if (kelvin > 200 && kelvin < 400)
+		sply->batt_state.batt_temp = (kelvin - 273) * 10;
+}
+
 static int cpcap_batt_get_property(struct power_supply *psy,
 				   enum power_supply_property psp,
 				   union power_supply_propval *val)
@@ -422,6 +450,8 @@ static int cpcap_batt_get_property(struct power_supply *psy,
 		break;
 
 	case POWER_SUPPLY_PROP_TEMP:
+		if (!sply->temp_from_user)
+			cpcap_batt_read_temp(sply);
 		val->intval = sply->batt_state.batt_temp;
 		break;
 
@@ -807,6 +837,7 @@ static int cpcap_batt_debug_set(void *prop, u64 val)
 
 	case POWER_SUPPLY_PROP_TEMP:
 		sply->batt_state.batt_temp = data;
+		sply->temp_from_user = true;
 		break;
 
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
