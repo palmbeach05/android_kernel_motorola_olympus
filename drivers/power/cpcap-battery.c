@@ -58,22 +58,6 @@ static long max_battery_level = 100;
 static struct workqueue_struct *wq;
 static struct delayed_work update_battery;
 
-static int __init cpcap_charger_enabled(char *s)
-{
-	if (s == NULL) {
-		own_charger_enabled = 0;
-		return 1;
-	}
-
-	if (!strcmp(s, "y"))
-		own_charger_enabled = 1;
-	else
-		own_charger_enabled = 0;
-
-	return 1;
-}
-__setup("cpcap_charger_enabled=", cpcap_charger_enabled);
-
 static long cpcap_batt_ioctl(struct file *file,
 			    unsigned int cmd,
 			    unsigned long arg);
@@ -1055,8 +1039,69 @@ static struct kobj_attribute cpcap_batt_attribute =
 	__ATTR(max_battery_level, 0666, show_max_battery_level,
 	       store_max_battery_level);
 
+static int cpcap_batt_sysfs_start(void)
+{
+	if (wq)
+		return 0;
+	if (!cpcap_batt_sply)
+		return -ENODEV;
+
+	sampling_rate = msecs_to_jiffies(SAMPLING_RATE_MS);
+	wq = create_singlethread_workqueue("battery_update_workqueue");
+	if (!wq)
+		return -ENOMEM;
+
+	INIT_DELAYED_WORK(&update_battery, cpcap_batt_update);
+	cpcap_batt_phasing();
+	queue_delayed_work_on(0, wq, &update_battery, 0);
+	return 0;
+}
+
+static ssize_t show_own_charger_enabled(struct kobject *kobj,
+					struct kobj_attribute *attr, char *buf)
+{
+	return sprintf(buf, "%d\n", own_charger_enabled);
+}
+
+static ssize_t store_own_charger_enabled(struct kobject *kobj,
+					 struct kobj_attribute *attr,
+					 const char *buf, size_t count)
+{
+	unsigned long val;
+	int ret;
+
+	ret = strict_strtoul(buf, 0, &val);
+	if (ret < 0)
+		return ret;
+	if (val > 1)
+		return -EINVAL;
+
+	if (val) {
+		own_charger_enabled = 1;
+		ret = cpcap_batt_sysfs_start();
+		if (ret) {
+			own_charger_enabled = 0;
+			return ret;
+		}
+	} else {
+		own_charger_enabled = 0;
+		if (wq) {
+			cancel_delayed_work_sync(&update_battery);
+			destroy_workqueue(wq);
+			wq = NULL;
+		}
+	}
+
+	return count;
+}
+
+static struct kobj_attribute own_charger_enabled_attribute =
+	__ATTR(own_charger_enabled, 0666, show_own_charger_enabled,
+	       store_own_charger_enabled);
+
 static struct attribute *cpcap_batt_attributes[] = {
 	&cpcap_batt_attribute.attr,
+	&own_charger_enabled_attribute.attr,
 	NULL
 };
 
@@ -1236,6 +1281,38 @@ static int __init cpcap_batt_init(void)
 
 	return platform_driver_register(&cpcap_batt_driver);
 }
+static int __init cpcap_batt_sysfs_init(void)
+{
+	int ret;
+
+	if (battery_control_kobj)
+		return 0;
+
+	battery_control_kobj =
+		kobject_create_and_add("battery_control", kernel_kobj);
+	if (!battery_control_kobj) {
+		pr_err("%s battery_control kobject create failed!\n",
+		       __func__);
+		return -ENOMEM;
+	}
+
+	ret = sysfs_create_group(battery_control_kobj,
+				 &battery_control_group);
+	if (ret) {
+		pr_info("%s battery_control sysfs create failed!\n",
+			__func__);
+		kobject_put(battery_control_kobj);
+		battery_control_kobj = NULL;
+		return ret;
+	}
+
+#ifdef CONFIG_HAS_EARLYSUSPEND
+	register_early_suspend(&battery_state_suspend);
+#endif
+	return 0;
+}
+late_initcall(cpcap_batt_sysfs_init);
+
 subsys_initcall(cpcap_batt_init);
 
 static void __exit cpcap_batt_exit(void)
