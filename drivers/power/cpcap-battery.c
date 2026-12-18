@@ -419,6 +419,9 @@ static void cpcap_batt_read_temp(struct cpcap_batt_ps *sply)
 	struct cpcap_adc_request req;
 	int kelvin;
 
+	cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCC2,
+			   CPCAP_BIT_THERMBIAS_EN, CPCAP_BIT_THERMBIAS_EN);
+
 	memset(&req, 0, sizeof(req));
 	req.type = CPCAP_ADC_TYPE_BANK_0;
 	req.format = CPCAP_ADC_FORMAT_CONVERTED;
@@ -585,6 +588,8 @@ static int cpcap_batt_status(struct cpcap_batt_ps *sply)
 	} else {
 		cpcap_regacc_write(sply->cpcap, CPCAP_REG_CRM, 944, 944);
 		cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCC2, 310, 310);
+		cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCC2,
+				   CPCAP_BIT_THERMBIAS_EN, CPCAP_BIT_THERMBIAS_EN);
 		cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCD0, 0, 0);
 		cpcap_regacc_write(sply->cpcap, CPCAP_REG_UCTM, 0,
 				   CPCAP_BIT_UCTM);
@@ -619,6 +624,8 @@ static void cpcap_batt_phasing(void)
 	cpcap_regacc_write(sply->cpcap, CPCAP_REG_CCM, 1002, 1002);
 	cpcap_regacc_write(sply->cpcap, CPCAP_REG_CRM, 944, 944);
 	cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCC2, 310, 310);
+	cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCC2,
+			   CPCAP_BIT_THERMBIAS_EN, CPCAP_BIT_THERMBIAS_EN);
 	cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCAL1, 504, 504);
 	cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCAL2, 506, 506);
 	cpcap_regacc_write(sply->cpcap, CPCAP_REG_ADCD0, 0, 0);
